@@ -130,7 +130,8 @@ constexpr uint32_t SILENT_REBOOT_TARGET_SETTINGS = 2;
 constexpr uint32_t SILENT_REBOOT_TARGET_JOIN_NETWORK = 3;
 constexpr uint32_t SILENT_REBOOT_TARGET_MAX = SILENT_REBOOT_TARGET_JOIN_NETWORK;
 constexpr uint32_t SILENT_REBOOT_LIGHT_ON = 1U << 0;
-constexpr uint64_t SLEEP_PLUGIN_REFRESH_INTERVAL_US = 15ULL * 60 * 1000 * 1000;
+constexpr uint8_t SLEEP_PLUGIN_REFRESH_INTERVAL_MINUTES = 30;
+constexpr uint8_t SLEEP_PLUGIN_REFRESH_START_HOUR = 8;
 constexpr uint16_t SLEEP_PLUGIN_REFRESH_MIN_BATTERY_PERCENT = 20;
 
 // How the device is coming back to life, resolved once at boot. Resume paths
@@ -375,7 +376,7 @@ static bool loadSleepFrameBuffer() {
 // drain (at-least-once). The caller's WiFi shutdown tears the radio down
 // either way. Deferrable events already queued (reader.exit) ride along in
 // the same drain.
-static void deliverSleepPluginEvents(const bool allowNetwork) {
+static bool deliverSleepPluginEvents(const bool allowNetwork, const bool requireFreshTime) {
   // Activity-owned state must be queued before sleep.enter and before this
   // same-sleep drain. The hook is idempotent with ordinary activity teardown.
   activityManager.prepareForSleep();
@@ -394,20 +395,21 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
     vars[varCount++] = {"percent", percent};
   }
   pluginevents::emit(pluginevents::Event::SleepEnter, vars, varCount);
-  if (!allowNetwork) return;
+  if (!allowNetwork) return false;
   if (WiFi.status() == WL_CONNECTED) {
+    const bool timeSynced = requireFreshTime && trustedtime::syncNow(5000);
     pluginevents::drain(&renderer);
-    return;
+    return timeSynced;
   }
   // Any connect-flagged queued event justifies the join, not only
   // sleep.enter: reader.session is queued while reading and delivered on this
   // same sleep, and a progress-sync plugin usually subscribes to it alone.
-  if (!pluginevents::wantsConnectAny()) return;
-  if (powerManager.getBatteryPercentage() < SLEEP_PLUGIN_REFRESH_MIN_BATTERY_PERCENT) return;
+  if (!pluginevents::wantsConnectAny()) return false;
+  if (powerManager.getBatteryPercentage() < SLEEP_PLUGIN_REFRESH_MIN_BATTERY_PERCENT) return false;
   // Sleep can be the first WiFi use since boot or deep-sleep wake.
   WIFI_STORE.loadFromFile();
   const auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
-  if (!cred) return;
+  if (!cred) return false;
 
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   WiFi.mode(WIFI_STA);
@@ -417,10 +419,13 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
     delay(100);
   }
   if (WiFi.status() == WL_CONNECTED) {
-    trustedtime::startSync();  // snap the clock floor while the network is up
+    const bool timeSynced = requireFreshTime ? trustedtime::syncNow(5000) : false;
+    if (!requireFreshTime) trustedtime::startSync();  // snap the clock floor while the network is up
     pluginevents::drain(&renderer);
+    return timeSynced;
   } else {
     LOG_DBG("MAIN", "Sleep-event WiFi join timed out; deferring delivery");
+    return false;
   }
 }
 
@@ -460,6 +465,42 @@ static bool holdSleepWhileUsbPowered() {
 }
 #endif
 
+static uint64_t nextSleepPluginRefreshDelayUs() {
+  const int64_t nowEpoch = trustedtime::trustedNow();
+  if (nowEpoch <= 0) return 0;
+
+  const time_t now = static_cast<time_t>(nowEpoch);
+  struct tm localNow;
+  if (!localtime_r(&now, &localNow)) return 0;
+
+  struct tm nextRefresh = localNow;
+  nextRefresh.tm_sec = 0;
+  nextRefresh.tm_isdst = -1;
+
+  if (localNow.tm_hour < SLEEP_PLUGIN_REFRESH_START_HOUR) {
+    nextRefresh.tm_hour = SLEEP_PLUGIN_REFRESH_START_HOUR;
+    nextRefresh.tm_min = 0;
+  } else {
+    const int nextMinute =
+        ((localNow.tm_min / SLEEP_PLUGIN_REFRESH_INTERVAL_MINUTES) + 1) * SLEEP_PLUGIN_REFRESH_INTERVAL_MINUTES;
+    if (nextMinute >= 60) {
+      ++nextRefresh.tm_hour;
+      nextRefresh.tm_min = 0;
+    } else {
+      nextRefresh.tm_min = nextMinute;
+    }
+    if (nextRefresh.tm_hour >= 24) {
+      ++nextRefresh.tm_mday;
+      nextRefresh.tm_hour = SLEEP_PLUGIN_REFRESH_START_HOUR;
+      nextRefresh.tm_min = 0;
+    }
+  }
+
+  const time_t nextEpoch = mktime(&nextRefresh);
+  if (nextEpoch <= now) return 0;
+  return static_cast<uint64_t>(nextEpoch - now) * 1000000ULL;
+}
+
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false, bool preserveSleepOrigin = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
@@ -469,16 +510,25 @@ void enterDeepSleep(bool fromTimeout = false, bool preserveSleepOrigin = false) 
   // floor now so a later cold boot resumes from it.
   trustedtime::note();
 
-  // Stop Bluetooth before plugin delivery can start WiFi; a timeout defers delivery.
-  deepSleepInProgress = true;
-  const bool bluetoothStopped = bleturner::beforeSleep(2000);
-  if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
-  deliverSleepPluginEvents(bluetoothStopped);
-
   const bool isQuickResumeSleep =
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
       (fromTimeout &&
        SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT);
+  const bool customSleepScreenSelected =
+      SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CUSTOM ||
+      (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_CUSTOM && !APP_STATE.lastSleepFromReader);
+  const bool sleepPluginRefreshConfigured = gpio.isXteinkDevice() && !gpio.deviceIsX3() && !isQuickResumeSleep &&
+                                            customSleepScreenSelected &&
+                                            pluginevents::anySubscriber(pluginevents::Event::SleepEnter);
+  const bool requireFreshTime = sleepPluginRefreshConfigured &&
+                                powerManager.getBatteryPercentage() >= SLEEP_PLUGIN_REFRESH_MIN_BATTERY_PERCENT &&
+                                !preserveSleepOrigin;
+
+  // Stop Bluetooth before plugin delivery can start WiFi; a timeout defers delivery.
+  deepSleepInProgress = true;
+  const bool bluetoothStopped = bleturner::beforeSleep(2000);
+  if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
+  const bool timeSyncedForScheduling = deliverSleepPluginEvents(bluetoothStopped, requireFreshTime);
   // Every sleep mode leaves a complete retained frame on the e-ink panel. Keep
   // it visible until the first useful reader or home paint replaces it.
   APP_STATE.showBootScreen = false;
@@ -510,15 +560,16 @@ void enterDeepSleep(bool fromTimeout = false, bool preserveSleepOrigin = false) 
   const bool wakeOnHeldButton = false;
 #endif
 
-  const bool customSleepImageVisible =
-      SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::CUSTOM ||
-      (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_CUSTOM && !APP_STATE.lastSleepFromReader);
-  const bool schedulePluginRefresh = gpio.isXteinkDevice() && !gpio.deviceIsX3() && !isQuickResumeSleep &&
-                                     customSleepImageVisible &&
-                                     pluginevents::anySubscriber(pluginevents::Event::SleepEnter) &&
-                                     powerManager.getBatteryPercentage() >= SLEEP_PLUGIN_REFRESH_MIN_BATTERY_PERCENT;
-  const uint64_t timerWakeUs = schedulePluginRefresh ? SLEEP_PLUGIN_REFRESH_INTERVAL_US : 0;
-  if (schedulePluginRefresh) LOG_DBG("SLP", "Scheduled plugin refresh in 15 minutes");
+  const bool schedulePluginRefresh =
+      sleepPluginRefreshConfigured && powerManager.getBatteryPercentage() >= SLEEP_PLUGIN_REFRESH_MIN_BATTERY_PERCENT;
+  const bool scheduleClockReady = preserveSleepOrigin || timeSyncedForScheduling;
+  const uint64_t timerWakeUs = schedulePluginRefresh && scheduleClockReady ? nextSleepPluginRefreshDelayUs() : 0;
+  if (timerWakeUs > 0) {
+    const uint32_t minutesUntilRefresh = static_cast<uint32_t>((timerWakeUs + 59999999ULL) / 60000000ULL);
+    LOG_DBG("SLP", "Scheduled plugin refresh in %u minutes", minutesUntilRefresh);
+  } else if (schedulePluginRefresh) {
+    LOG_DBG("SLP", "Plugin refresh timer not scheduled because local time is unavailable or unsynced");
+  }
 
   halTiltSensor.deepSleep();
   display.deepSleep();

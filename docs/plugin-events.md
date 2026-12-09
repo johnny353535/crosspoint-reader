@@ -37,13 +37,16 @@ is logged and not subscribed.
 down (a fresh sleep image, a pre-sleep progress push), so the sleep path
 actively brings WiFi up to deliver it at sleep entry instead of waiting for
 the next online session. On Xteink X4, a subscribed `sleep.enter` handler also
-enables a maintenance wake every 15 minutes when `CUSTOM` is selected, or
-`COVER_CUSTOM` is selected while not sleeping from a reader, and battery is at
-least 20%. That wake runs the normal sleep-entry drain and returns to deep
-sleep. Handlers may therefore receive `sleep.enter` repeatedly while the device
-remains asleep. Each occurrence is a new event; handlers should tolerate
-repeated actions, while `{event.id}` can deduplicate retries of one queued
-occurrence.
+enables a maintenance wake every 30 minutes from 08:00 through 23:30 local time
+when `CUSTOM` is selected, or `COVER_CUSTOM` is selected while not sleeping from
+a reader, and battery is at least 20%. Overnight, it schedules the next wake for
+08:00. The first timer requires a successful time sync; if local time is not
+available, recurring wakes are not armed. A user-triggered sleep still runs the
+normal sleep-entry drain at any time. Each maintenance wake runs the normal
+drain and returns to deep sleep, so handlers may receive `sleep.enter`
+repeatedly while the device remains asleep. Each occurrence is a new event;
+handlers should tolerate repeated actions, while `{event.id}` can deduplicate
+retries of one queued occurrence.
 See "sleep.enter delivery" below.
 
 ## The event whitelist
@@ -173,9 +176,10 @@ drain like any other (at-least-once; a handler whose action only made sense for
 that particular sleep should tolerate or ignore the late retry, e.g. by checking
 `{event.ts}`). Other events already queued for the same plugin (`reader.exit` and
 friends) ride along in the sleep-time drain. On X4, a timer is armed for the
-next 15-minute maintenance wake when a `sleep.enter` subscriber exists, the
-sleep uses `CUSTOM` or `COVER_CUSTOM` while not sleeping from a reader, it does
-not use Quick Resume, and battery is at least 20%. If
+next 30-minute local-time boundary from 08:00 through 23:30 when a `sleep.enter`
+subscriber exists, the sleep uses `CUSTOM` or `COVER_CUSTOM` while not sleeping
+from a reader, it does not use Quick Resume, and battery is at least 20%. When
+the local time is outside that window, the next scheduled wake is 08:00. If
 battery falls below 20% by the time the timer wakes, `sleep.enter` is still
 emitted, but the device will not bring WiFi up to deliver queued events, and
 another timer is not armed.
